@@ -223,6 +223,20 @@ def _main_pid(unit: str) -> int | None:
     return pid if pid > 1 else None
 
 
+def _startup_diagnostics(home: Path) -> str:
+    """Last health reply and gateway journal, so a CI startup timeout is explainable."""
+    health = _gateway_cli(home, "rpc", "health")
+    journal = _command(
+        ["/usr/bin/journalctl", "-u", GATEWAY_UNIT, "--no-pager", "-n", "80", "-o", "short-monotonic"]
+    )
+    status = _systemctl("status", GATEWAY_UNIT, "--no-pager", check=False)
+    return (
+        f"rpc health exit {health.returncode}: {(health.stdout + health.stderr)[-1500:]}\n"
+        f"--- systemctl status ---\n{status.stdout[-1500:]}\n"
+        f"--- journal ---\n{journal.stdout[-6000:]}"
+    )
+
+
 def _wait_main_pid(unit: str, *, different_from: int | None = None) -> int:
     return wait_for(
         lambda: (
@@ -553,11 +567,16 @@ def _live_module_activation_contract(*, lifecycle: bool = False):
                 _systemctl("daemon-reload")
                 _systemctl("enable", "--now", GATEWAY_UNIT)
                 gateway_pid = _wait_main_pid(GATEWAY_UNIT)
-                wait_for(
-                    lambda: _gateway_cli(home, "rpc", "health").returncode == 0,
-                    timeout=20.0,
-                    interval=0.1,
-                )
+                try:
+                    wait_for(
+                        lambda: _gateway_cli(home, "rpc", "health").returncode == 0,
+                        timeout=20.0,
+                        interval=0.1,
+                    )
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"{error}\n{_startup_diagnostics(home)}"
+                    ) from None
                 assert telegram.method_counts() == {}
                 assert _binary_hash(binary_copy) == _binary_hash(BIN)
 
