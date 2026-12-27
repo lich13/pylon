@@ -737,6 +737,19 @@ async fn freeze_and_stop_prevent_new_batches() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn gateway_keeps_its_minute_pace_between_daily_sweeps() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut maintenance = Maintenance::new(&Config::new(temp.path().to_owned()));
+    tokio::time::advance(Duration::from_secs(600)).await;
+    maintenance.retained();
+    tokio::time::advance(Duration::from_secs(7200)).await;
+    assert_eq!(
+        Maintenance::delay(maintenance.next_retention, true, false),
+        60.0
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn maintenance_waits_ten_minutes_then_skips_frozen_hourly_rounds() {
     use std::sync::Arc;
     let (temp, store) = store();
