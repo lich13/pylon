@@ -610,8 +610,14 @@ impl Maintenance {
     fn swept(&mut self) {
         self.next_sweep = tokio::time::Instant::now() + Duration::from_secs(3600);
     }
-    // The deadline must be one the calling process renews: a stale one makes
-    // every wait zero and spins the loop.
+    // Each process waits on the deadline it renews: a stale one makes every
+    // wait zero and spins the loop.
+    fn gateway_delay(&self, retention_enabled: bool, frozen: bool) -> f64 {
+        Self::delay(self.next_retention, retention_enabled, frozen)
+    }
+    fn executor_delay(&self, retention_enabled: bool, frozen: bool) -> f64 {
+        Self::delay(self.next_sweep, retention_enabled, frozen)
+    }
     fn delay(deadline: tokio::time::Instant, retention_enabled: bool, frozen: bool) -> f64 {
         if retention_enabled && !frozen {
             deadline
@@ -692,11 +698,7 @@ pub(crate) async fn gateway(app: crate::api::App, mut stop: watch::Receiver<bool
         }
         if wait(
             &mut stop,
-            Maintenance::delay(
-                maintenance.next_retention,
-                settings.retention.enabled,
-                frozen,
-            ),
+            maintenance.gateway_delay(settings.retention.enabled, frozen),
         )
         .await
         {
@@ -771,8 +773,12 @@ pub(crate) async fn executor(config: Config, mut stop: watch::Receiver<bool>) {
                     .retention = metrics.snapshot();
             }
         }
-        let delay = Maintenance::delay(maintenance.next_sweep, retention_enabled, frozen);
-        if wait(&mut stop, delay).await {
+        if wait(
+            &mut stop,
+            maintenance.executor_delay(retention_enabled, frozen),
+        )
+        .await
+        {
             break;
         }
     }

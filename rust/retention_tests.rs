@@ -743,10 +743,7 @@ async fn gateway_keeps_its_minute_pace_between_daily_sweeps() {
     tokio::time::advance(Duration::from_secs(600)).await;
     maintenance.retained();
     tokio::time::advance(Duration::from_secs(7200)).await;
-    assert_eq!(
-        Maintenance::delay(maintenance.next_retention, true, false),
-        60.0
-    );
+    assert_eq!(maintenance.gateway_delay(true, false), 60.0);
 }
 
 #[tokio::test(start_paused = true)]
