@@ -31,6 +31,8 @@ SYSTEMD_DIRS = (
     Path("/usr/lib/systemd/system"),
     Path("/lib/systemd/system"),
 )
+# systemd runs the gateway from here: root-owned like production, and never noexec (/run is on some CI hosts).
+FIXTURE_PARENT = Path("/srv")
 GATEWAY_UNIT = "pylon-gateway.service"
 MODULE_TEMPLATE = "pylon-module@.service"
 
@@ -67,8 +69,8 @@ def _require_linux_root_systemd() -> None:
         pytest.fail("set PYLON_GATEWAY_BIN to the already-built gateway binary")
     if not BIN.is_file() or not os.access(BIN, os.X_OK):
         pytest.fail(f"PYLON_GATEWAY_BIN is missing or not executable: {BIN}")
-    if not Path("/run").is_dir() or not os.access("/run", os.W_OK):
-        pytest.fail("the Linux systemd fixture requires writable /run")
+    if not FIXTURE_PARENT.is_dir() or os.statvfs(FIXTURE_PARENT).f_flag & (os.ST_RDONLY | os.ST_NOEXEC):
+        pytest.fail(f"the Linux systemd fixture requires a writable, executable {FIXTURE_PARENT}")
     if not Path("/usr/bin/systemctl").is_file():
         pytest.fail("systemctl is unavailable in the Linux systemd CI VM")
     manager = _systemctl("show", "--property=Version", "--value", check=False)
@@ -483,7 +485,7 @@ def _live_module_activation_contract(*, lifecycle: bool = False):
     test_error: BaseException | None = None
 
     try:
-        with tempfile.TemporaryDirectory(prefix="pyl-act-", dir="/run") as raw_root:
+        with tempfile.TemporaryDirectory(prefix="pyl-act-", dir=FIXTURE_PARENT) as raw_root:
             fixture_root = Path(raw_root)
             fixture_root.chmod(0o755)
             try:
