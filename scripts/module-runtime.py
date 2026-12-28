@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or reuse the offline module runtime locally; never uploads module source.
+"""Build or reuse the offline module runtime on Linux x86_64; never uploads module source.
 
 The build runs in a pinned Ubuntu 24.04 root filesystem (same glibc as the
 server and the former CI runner) through `sudo chroot`, using the external
@@ -28,17 +28,13 @@ import urllib.request
 
 FORMAT = 1
 ARCHIVE = 'pylon-runtime.tar.gz'
-# Inputs that change the runtime bytes. Module source is deliberately absent.
+# Everything the build reads. Module, SDK and root helper sources are deployed separately.
 KEY_FILES = (
     'requirements.lock',
     'deployment/bootstrap.lock',
     'deployment/build_runtime.py',
     'deployment/runtime.py',
-    'sdk/pyproject.toml',
-    'privileged/pyproject.toml',
 )
-# Copied into the build root; build_runtime.py wheels sdk and privileged.
-BUILD_INPUTS = (*KEY_FILES, 'sdk/src', 'privileged/src')
 BASE_NAME = 'ubuntu-base-24.04.5-base-amd64.tar.gz'
 BASE_URL = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/' + BASE_NAME
 BASE_SHA256 = 'e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86'
@@ -48,11 +44,10 @@ APT_PACKAGES = (
     'ca-certificates', 'python3', 'pkg-config', 'xz-utils',
     'build-essential', 'libssl-dev', 'zlib1g-dev', 'libbz2-dev', 'libreadline-dev',
     'libsqlite3-dev', 'libffi-dev', 'liblzma-dev', 'libncurses-dev', 'uuid-dev',
-    'libgdbm-dev', 'libgdbm-compat-dev', 'tk-dev',
+    'libgdbm-dev', 'libgdbm-compat-dev', 'libzstd-dev', 'tk-dev',
 )
 MAX_TOTAL = 2 * 1024**3
 MAX_MEMBERS = 100000
-SKIP_PARTS = {'__pycache__', '.pytest_cache', 'build', 'dist'}
 
 
 def digest(path):
@@ -134,32 +129,14 @@ def verify(directory, source, version, key):
     return metadata
 
 
-def stage_inputs(source, destination):
-    """Copy only lockfiles, build scripts, SDK and privileged package sources."""
-    source = Path(source)
-    for relative in BUILD_INPUTS:
-        origin = source / relative
-        if origin.is_symlink():
-            raise ValueError('symlinked runtime input: ' + relative)
-        if origin.is_file():
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(origin, target)
-            continue
-        if not origin.is_dir():
-            raise ValueError('missing runtime input: ' + relative)
-        for path in sorted(origin.rglob('*')):
-            parts = path.relative_to(source).parts
-            if SKIP_PARTS.intersection(parts) or any(part.endswith('.egg-info') for part in parts):
-                continue
-            if path.is_symlink():
-                raise ValueError('symlinked runtime input: ' + path.relative_to(source).as_posix())
-            target = destination / path.relative_to(source)
-            if path.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif path.is_file() and path.suffix != '.pyc':
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
+def stage_inputs(source, destination, version, key):
+    """Copy only the lockfiles and build scripts, refusing inputs edited since the key was taken."""
+    for relative in KEY_FILES:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(source) / relative, target)
+    if cache_key(destination, version)[0] != key:
+        raise ValueError('runtime inputs changed while preparing the build')
 
 
 def privileged(args):
@@ -201,7 +178,7 @@ def chroot_build(source, version, key, revision, work, cache):
     image = base_image(cache)
     root = work / 'rootfs'
     staged = work / 'input'
-    stage_inputs(source, staged)
+    stage_inputs(source, staged, version, key)
     (work / 'driver.py').write_text(DRIVER)
     subprocess.run(privileged(['mkdir', root]), check=True)
     subprocess.run(privileged(['tar', '-xzf', image, '-C', root]), check=True)
@@ -233,13 +210,14 @@ def chroot_build(source, version, key, revision, work, cache):
 
 
 def cleanup_root(root):
+    if not os.path.lexists(root):
+        return
     for target in ('dev', 'proc'):
         if os.path.ismount(root / target):
             subprocess.run(privileged(['umount', '-R', root / target]), check=False)
     if mounted(root):
         raise RuntimeError('build root still has mounts; left in place: ' + str(root))
-    if os.path.lexists(root):
-        subprocess.run(privileged(['rm', '-rf', '--one-file-system', root]), check=True)
+    subprocess.run(privileged(['rm', '-rf', '--one-file-system', root]), check=True)
 
 
 def gateway_revision():
@@ -288,7 +266,7 @@ def main(argv=None):
     for name in ('key', 'build', 'verify'):
         command = sub.add_parser(name)
         command.add_argument('--source', type=Path, required=True, help='pylon-tasks directory')
-        command.add_argument('--python', default=platform.python_version(), help='Python version; defaults to the current interpreter')
+        command.add_argument('--python', required=True, help='Python version pinned in deployment/build_runtime.py')
         command.add_argument('--cache', type=Path, default=default_cache())
     args = parser.parse_args(argv)
     if args.action == 'key':

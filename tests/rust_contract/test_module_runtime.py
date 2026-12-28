@@ -12,16 +12,16 @@ spec = importlib.util.spec_from_file_location('module_runtime', SCRIPT)
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 REVISION = 'a' * 40
+INPUTS = ('requirements.lock', 'deployment/bootstrap.lock', 'deployment/build_runtime.py', 'deployment/runtime.py')
 
 
 def source_tree(root):
-    for relative in runtime.KEY_FILES:
+    for relative in INPUTS:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(relative + '\n')
-    for package in ('sdk/src/pylon_sdk', 'privileged/src/pylon_privileged'):
-        (root / package).mkdir(parents=True)
-        (root / package / '__init__.py').write_text('')
+    (root / 'sdk/src/pylon_sdk').mkdir(parents=True)
+    (root / 'sdk/src/pylon_sdk/__init__.py').write_text('')
     (root / 'gmail/src').mkdir(parents=True)
     (root / 'gmail/src/private.py').write_text('SECRET = 1\n')
     return root
@@ -66,7 +66,7 @@ def test_key_tracks_python_and_dependencies_but_not_module_source(tmp_path):
     (source / 'gmail/src/private.py').write_text('SECRET = 2\n')
     (source / 'sdk/src/pylon_sdk/__init__.py').write_text('changed = 1\n')
     assert runtime.cache_key(source, '3.14.10')[0] == key
-    for relative in ('requirements.lock', 'deployment/bootstrap.lock', 'deployment/build_runtime.py'):
+    for relative in INPUTS:
         before = (source / relative).read_text()
         (source / relative).write_text(before + 'x\n')
         assert runtime.cache_key(source, '3.14.10')[0] != key
@@ -94,14 +94,17 @@ def test_build_once_then_reuse_without_touching_source(tmp_path):
 
 def test_stage_inputs_copies_only_runtime_inputs(tmp_path):
     source = source_tree(tmp_path / 'src')
-    (source / 'sdk/src/pylon_sdk/__pycache__').mkdir()
-    (source / 'sdk/src/pylon_sdk/__pycache__/x.pyc').write_bytes(b'')
-    runtime.stage_inputs(source, tmp_path / 'staged')
+    key = runtime.cache_key(source, '3.14.10')[0]
+    runtime.stage_inputs(source, tmp_path / 'staged', '3.14.10', key)
     copied = {p.relative_to(tmp_path / 'staged').as_posix() for p in (tmp_path / 'staged').rglob('*') if p.is_file()}
-    assert copied == {*runtime.KEY_FILES, 'sdk/src/pylon_sdk/__init__.py', 'privileged/src/pylon_privileged/__init__.py'}
-    (source / 'sdk/src/link.py').symlink_to(source / 'gmail/src/private.py')
-    with pytest.raises(ValueError, match='symlinked'):
-        runtime.stage_inputs(source, tmp_path / 'again')
+    assert copied == set(INPUTS)
+    (source / 'deployment/bootstrap.lock').write_text('edited after the key was taken\n')
+    with pytest.raises(ValueError, match='changed while preparing'):
+        runtime.stage_inputs(source, tmp_path / 'again', '3.14.10', key)
+    (source / 'requirements.lock').unlink()
+    (source / 'requirements.lock').symlink_to(source / 'gmail/src/private.py')
+    with pytest.raises(ValueError, match='missing runtime input'):
+        runtime.cache_key(source, '3.14.10')
 
 
 def test_tampered_cache_is_refused(tmp_path):

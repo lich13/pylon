@@ -158,14 +158,14 @@ API v2 和业务记录保持兼容，仅新增通知查询索引；SDK 调用与
 
 本机开发使用当前稳定版 Python、Node 和 Rust，依赖沿用锁文件。离线模块运行时继续记录实际 Python 版本与依赖校验信息，供缓存和部署校验使用；本仓库不再指定旧版解释器作为默认或回退版本。
 
-离线运行时在本机构建：`scripts/module-runtime.py` 在固定校验的 Ubuntu 24.04 基础镜像中（与服务器相同的 glibc，经 `sudo chroot`）调用外置目录的 `deployment/build_runtime.py`，从校验后的官方源码编译 Python，产出 `pylon-runtime.tar.gz` 和 `runtime.json`。缓存键只覆盖 Python 版本、`requirements.lock`、`deployment/bootstrap.lock`、构建脚本及 SDK／特权包的依赖声明；键不变时直接复用，复用前核对哈希、元数据和归档安全性。业务源码不进入构建根，也不上传任何位置。服务器仅离线安装，不编译 Python 或依赖。
+离线运行时在 Linux x86_64 主机上构建（macOS 不支持）：`scripts/module-runtime.py` 在固定校验的 Ubuntu 24.04 基础镜像中（与服务器相同的 glibc，经 `sudo chroot`）调用外置目录的 `deployment/build_runtime.py`，从校验后的官方源码编译 Python，加上锁定的依赖和无头浏览器，并在构建根里离线安装验证一次，产出 `pylon-runtime.tar.gz` 和 `runtime.json`。成品不含 SDK 与特权 helper，两者各自发布。缓存键覆盖 Python 版本、基础镜像、两份锁文件（`requirements.lock`、`deployment/bootstrap.lock`）与构建脚本；键不变时直接复用，复用前核对哈希、元数据和归档安全性。业务源码不进入构建根，也不上传任何位置。服务器仅离线安装，不编译 Python 或依赖。
 
 ```sh
-scripts/module-runtime.py build --source ../pylon-tasks   # 键未变时输出 "reused": true
-scripts/module-runtime.py key --source ../pylon-tasks
+scripts/module-runtime.py build --source ../pylon-tasks --python 3.14.10   # 键未变时输出 "reused": true
+scripts/module-runtime.py key --source ../pylon-tasks --python 3.14.10
 ```
 
-缓存位于 `$PYLON_RUNTIME_CACHE`，默认 `~/.cache/pylon/runtime/<键>/`，含 `pylon-runtime.tar.gz`、`runtime.json`（`source_sha256` 即缓存键，`gateway_revision` 为构建时的网关提交）和 `build.json`。只支持 Linux x86_64，需要免密 sudo 和访问 python.org、Ubuntu 软件源、PyPI、nodesource 及 Playwright 下载源。
+缓存位于 `$PYLON_RUNTIME_CACHE`，默认 `~/.cache/pylon/runtime/<键>/`，含 `pylon-runtime.tar.gz`、`runtime.json`（`source_sha256` 即缓存键，`gateway_revision` 为构建时的网关提交）和 `build.json`。只支持 Linux x86_64，需要免密 sudo 和访问 python.org、Ubuntu 软件源、PyPI 及 Playwright 下载源。可用的 Python 版本以 `deployment/build_runtime.py` 里登记了源码哈希的为准。
 
 ## v0.5.14 运行与升级
 
@@ -225,7 +225,7 @@ target/debug/pylon modules check example --directory ../pylon-tasks
 target/debug/pylon modules deploy example --directory ../pylon-tasks --host production-alias
 ```
 
-模块改动只需本机 `modules check` 后 `modules deploy`：用当前网关二进制 `modules pack` 打包，经 SSH 上传后由服务器 `pylon modules install --activate` 安装，不经过 GitHub CI。依赖锁或 Python 版本变化时先用 `scripts/module-runtime.py` 重建运行时。
+模块改动只需本机 `modules check` 后 `modules deploy`：用当前网关二进制 `modules pack` 打包，经 SSH 上传后由服务器 `pylon modules install --activate` 安装，不经过 GitHub CI。依赖锁或 Python 版本变化时先用 `scripts/module-runtime.py` 重建运行时，安装与切换见 `pylon-tasks` 的 `AGENTS.md`。
 
 服务器上 `pylon modules rollback example --activate` 回到上一模块版本。普通部署只重启该模块的服务；网关进程和其他模块保持运行。在途任务固定启动时的源码版本。停止准备钩子会等待本模块在途工作；数据版本变化还要求冻结新触发。
 
