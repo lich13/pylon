@@ -59,6 +59,13 @@ pub(crate) fn payload_digest(value: &Value) -> String {
     crate::digest(value.to_string())
 }
 
+/// Kept among the callback digests of a text that was split into several
+/// messages; only the last one is retained. A new field would make the record
+/// unreadable for v0.5.35, and no button can carry an object as its data.
+fn split_marker() -> String {
+    payload_digest(&json!({"split":true}))
+}
+
 fn telegram_receipt(receipt: &Value) -> bool {
     receipt.is_object()
         && receipt["message_id"].as_i64().is_some_and(|id| id > 0)
@@ -112,6 +119,13 @@ impl Gone {
             "event id already has different content"
         );
         Ok(())
+    }
+    /// The delivered message, or null when it is only a fragment of the text.
+    pub fn whole_message(&self) -> Value {
+        if self.callbacks.contains(&split_marker()) {
+            return Value::Null;
+        }
+        self.receipt.clone()
     }
     fn message_key(&self) -> Option<String> {
         (self.kind != "bark")
@@ -227,16 +241,11 @@ pub(crate) fn expires(key: &str, raw: &str) -> Result<f64> {
     Ok(message.expires_at)
 }
 
-pub(crate) fn owns(
-    db: &Connection,
-    bot: &str,
-    owner: &str,
-    mid: i64,
-    data: &Value,
-    now: f64,
-) -> Result<bool> {
+/// Retained deliveries of `bot` whose last message is `mid`.
+pub(crate) fn by_message(db: &Connection, bot: &str, mid: i64, now: f64) -> Result<Vec<Gone>> {
     let prefix = format!("{MESSAGE_PREFIX}{bot}:{mid}:");
     let upper = format!("{MESSAGE_PREFIX}{bot}:{mid};");
+    let mut found = Vec::new();
     let mut q = db.prepare("SELECT key,value FROM kv WHERE key>=? AND key<?")?;
     for row in q.query_map(params![prefix, upper], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -251,13 +260,24 @@ pub(crate) fn owns(
             gone.message_key().as_ref() == Some(&key) && gone.expires_at == message.expires_at,
             "event history conflict"
         );
-        if crate::telegram::numeric_id(&gone.receipt["chat_id"]) == owner
-            && gone.callbacks.contains(&payload_digest(data))
-        {
-            return Ok(true);
-        }
+        found.push(gone);
     }
-    Ok(false)
+    Ok(found)
+}
+
+pub(crate) fn owns(
+    db: &Connection,
+    bot: &str,
+    owner: &str,
+    mid: i64,
+    data: &Value,
+    now: f64,
+) -> Result<bool> {
+    let data = payload_digest(data);
+    Ok(by_message(db, bot, mid, now)?.iter().any(|gone| {
+        crate::telegram::numeric_id(&gone.receipt["chat_id"]) == owner
+            && gone.callbacks.contains(&data)
+    }))
 }
 
 /// Return None for uncertain, malformed or partial results; those keep their body.
@@ -308,6 +328,9 @@ pub(crate) fn from_event(event: &Value, now: f64, days: u32) -> Option<Gone> {
                 }
             }
         }
+    }
+    if receipt.as_array().is_some_and(|r| r.len() > 1) {
+        callbacks.push(split_marker());
     }
     callbacks.sort();
     callbacks.dedup();

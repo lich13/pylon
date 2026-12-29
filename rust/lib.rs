@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod db;
 pub mod deployment;
 pub mod downgrade;
+mod edits;
 pub mod errors;
 mod event_history;
 pub mod modules;

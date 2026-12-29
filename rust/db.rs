@@ -97,6 +97,34 @@ fn source_chats(db: &Connection, bot: &str) -> Result<BTreeSet<String>> {
     Ok(chats)
 }
 
+/// Deliveries of `bot` whose last (or only) message is `mid`, as
+/// `(id, payload, receipt)`.
+pub(crate) fn events_with_message(
+    db: &Connection,
+    bot: &str,
+    mid: i64,
+) -> Result<Vec<(String, Value, Value)>> {
+    let mut query = db.prepare("SELECT id,payload,receipt FROM events WHERE id IN (SELECT id FROM events WHERE profile=?1 AND receipt IS NOT NULL AND json_extract(receipt,'$[#-1].message_id')=?2 UNION SELECT id FROM events WHERE profile=?1 AND receipt IS NOT NULL AND json_extract(receipt,'$.message_id')=?2)")?;
+    let rows = query
+        .query_map(params![bot, mid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(id, payload, receipt)| {
+            Ok((
+                id,
+                serde_json::from_str(&payload)?,
+                serde_json::from_str(&receipt)?,
+            ))
+        })
+        .collect()
+}
+
 /// Runtime state key families that belong to one bot. Delivery history and
 /// shared rows are deliberately absent.
 const BOT_STATE_PREFIXES: &[&str] = &[
@@ -474,7 +502,11 @@ impl Store {
         )?;
         Ok(exists || self.history(&db, id)?.is_some())
     }
-    fn history(&self, db: &Connection, id: &str) -> Result<Option<crate::event_history::Gone>> {
+    pub(crate) fn history(
+        &self,
+        db: &Connection,
+        id: &str,
+    ) -> Result<Option<crate::event_history::Gone>> {
         let gone = crate::event_history::read(db, id, crate::now())?;
         if gone.is_some() {
             self.runtime.retention.hits.fetch_add(1, Ordering::Relaxed);
@@ -544,6 +576,7 @@ impl Store {
             return Ok(gone.result());
         } else {
             crate::event_history::remove_expired(&tx, id, crate::now())?;
+            crate::edits::validate(self, &tx, module, bot, value)?;
             tx.execute("INSERT INTO events(id,profile,job_id,kind,payload,status,attempts,next_attempt,created_at,updated_at,module) VALUES(?,?,?,?,?,'pending',0,?,?,?,?)",
                 params![id,bot,value["job_id"].as_str().unwrap_or("manual"),kind,value["payload"].to_string(),value["next_attempt"].as_f64().unwrap_or(0.0),value["created_at"].as_f64().unwrap_or(crate::now()),crate::now(),module])?;
         }
@@ -767,7 +800,7 @@ impl Store {
                 }
                 checked_sources.insert(source.clone());
             }
-            // Message ids belong to the old bot's conversation; a reply
+            // Message ids belong to the old bot's conversation; a reply or edit
             // reference would fail or point elsewhere through another bot.
             let mut payload: Value =
                 serde_json::from_str(&payload).context("invalid delivery payload")?;
@@ -775,6 +808,7 @@ impl Store {
                 .as_object_mut()
                 .and_then(|p| p.remove("reply_to_message_id"))
                 .is_some();
+            let edit_removed = crate::edits::detach(&mut payload);
             let changed = tx.execute(
                 "UPDATE events SET profile=?,payload=?,next_attempt=?,updated_at=? WHERE id=? AND status='pending' AND profile=?",
                 params![target, payload.to_string(), now, now, id, source],
@@ -787,6 +821,9 @@ impl Store {
             resolution["retargeted_by"] = json!(actor);
             if reply_removed {
                 resolution["reply_reference_removed"] = json!(true);
+            }
+            if edit_removed {
+                resolution["edit_reference_removed"] = json!(true);
             }
             put_on(tx, &format!("{RESOLUTION_PREFIX}{id}"), &resolution)?;
             results.push(public_event(
@@ -1044,9 +1081,9 @@ impl Store {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let query = if system_only {
-            "SELECT id,kind,payload,receipt,attempts FROM events WHERE profile=? AND status='pending' AND next_attempt<=? AND (? IS NULL OR (kind='bark')=?) AND module='gateway' AND job_id='freeze-alert' ORDER BY created_at,id LIMIT 1"
+            "SELECT id,kind,payload,receipt,attempts,module,created_at,updated_at FROM events WHERE profile=? AND status='pending' AND next_attempt<=? AND (? IS NULL OR (kind='bark')=?) AND module='gateway' AND job_id='freeze-alert' ORDER BY created_at,id LIMIT 1"
         } else {
-            "SELECT id,kind,payload,receipt,attempts FROM events WHERE profile=? AND status='pending' AND next_attempt<=? AND (? IS NULL OR (kind='bark')=?) ORDER BY created_at,id LIMIT 1"
+            "SELECT id,kind,payload,receipt,attempts,module,created_at,updated_at FROM events WHERE profile=? AND status='pending' AND next_attempt<=? AND (? IS NULL OR (kind='bark')=?) ORDER BY created_at,id LIMIT 1"
         };
         let row = tx
             .query_row(query, params![bot, crate::now(), bark, bark], |r| {
@@ -1056,10 +1093,14 @@ impl Store {
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, f64>(6)?,
+                    r.get::<_, f64>(7)?,
                 ))
             })
             .optional()?;
-        let Some((id, kind, payload, receipt, attempts)) = row else {
+        let Some((id, kind, payload, receipt, attempts, module, created_at, updated_at)) = row
+        else {
             let due = if system_only {
                 tx.query_row(
                     "SELECT min(next_attempt) FROM events WHERE profile=? AND status='pending' AND (? IS NULL OR (kind='bark')=?) AND module='gateway' AND job_id='freeze-alert'",
@@ -1098,13 +1139,53 @@ impl Store {
                 return Ok(Claim::Discarded);
             }
         };
+        let mut edit_target = None;
+        if kind == "text" && receipt.is_none() {
+            use crate::edits::{Claimed, Plan};
+            let now = crate::now();
+            let due = Claimed {
+                id: &id,
+                module: &module,
+                bot,
+                payload: &payload,
+                created_at,
+                updated_at,
+            };
+            let settled = match crate::edits::plan(self, &tx, &due, now) {
+                Ok(Plan::Deliver(target)) => {
+                    edit_target = target;
+                    None
+                }
+                Ok(Plan::Wait(until)) => {
+                    // `updated_at` keeps counting from the hand-off or last attempt.
+                    tx.execute(
+                        "UPDATE events SET next_attempt=? WHERE id=?",
+                        params![until, id],
+                    )?;
+                    tx.commit()?;
+                    return Ok(Claim::Discarded);
+                }
+                Ok(Plan::Superseded) => Some(("suppressed", "superseded by a newer edit")),
+                Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                // Never let one unusable edit block the queue behind it.
+                Err(_) => Some(("failed", "edit target rejected")),
+            };
+            if let Some((status, reason)) = settled {
+                tx.execute(
+                    "UPDATE events SET status=?,error=?,updated_at=? WHERE id=?",
+                    params![status, reason, now, id],
+                )?;
+                tx.commit()?;
+                return Ok(Claim::Discarded);
+            }
+        }
         tx.execute(
             "UPDATE events SET status='sending',attempts=attempts+1,updated_at=? WHERE id=?",
             params![crate::now(), id],
         )?;
         tx.commit()?;
         Ok(Claim::Event(
-            json!({"id":id,"profile":bot,"kind":kind,"payload":payload,"receipt":receipt,"attempts":attempts+1}),
+            json!({"id":id,"profile":bot,"kind":kind,"payload":payload,"receipt":receipt,"attempts":attempts+1,"edit_target":edit_target}),
         ))
     }
     pub fn finish(
@@ -1147,13 +1228,7 @@ impl Store {
             return Ok(false);
         };
         let db = self.connect()?;
-        let mut stmt=db.prepare("SELECT payload,receipt FROM events WHERE id IN (SELECT id FROM events WHERE profile=?1 AND receipt IS NOT NULL AND json_extract(receipt,'$[#-1].message_id')=?2 UNION SELECT id FROM events WHERE profile=?1 AND receipt IS NOT NULL AND json_extract(receipt,'$.message_id')=?2)")?;
-        for row in stmt.query_map(params![bot, mid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (p, r) = row?;
-            let p: Value = serde_json::from_str(&p)?;
-            let r: Value = serde_json::from_str(&r)?;
+        for (_, p, r) in events_with_message(&db, bot, mid)? {
             let r = r.as_array().and_then(|a| a.last()).unwrap_or(&r);
             if crate::telegram::numeric_id(&r["chat_id"]) != owner {
                 continue;

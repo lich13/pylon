@@ -456,6 +456,10 @@ async fn command_once_with_stop(
         .and_then(|v| v.remove("_module"))
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "gateway".into());
+    let clicked = (kind == "callback_query")
+        .then(|| message["message"]["message_id"].as_i64())
+        .flatten();
+    crate::edits::bind_reply(&mut reply, clicked);
     if owner == "gateway" && status == "uncertain" {
         reply["expires_at"] = json!(crate::now() + 600.0);
     }

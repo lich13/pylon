@@ -54,6 +54,8 @@ pub struct Failure {
     pub class: &'static str,
     pub http_status: Option<u16>,
     pub telegram_error_code: Option<i64>,
+    /// Why Telegram refused an edit (see `edit_refusal`); empty otherwise.
+    pub edit_refusal: &'static str,
 }
 impl Default for Failure {
     fn default() -> Self {
@@ -64,6 +66,7 @@ impl Default for Failure {
             class: "",
             http_status: None,
             telegram_error_code: None,
+            edit_refusal: "",
         }
     }
 }
@@ -169,7 +172,7 @@ impl Telegram {
             delay: 30.0,
             class: "invalid_response",
             http_status: Some(status),
-            telegram_error_code: None,
+            ..Default::default()
         };
         let value: Value = response.json().await.map_err(|_| {
             invalid_response(status, read_only);
@@ -186,7 +189,8 @@ impl Telegram {
             return Err(invalid());
         }
         let code = value["error_code"].as_u64().unwrap_or(status as u64);
-        // Telegram descriptions can contain request data. Persist only the code.
+        // Telegram descriptions can contain request data. Persist only the code
+        // and the fixed reason an edit was refused.
         Err(Failure {
             status: if code == 429 {
                 "pending"
@@ -208,6 +212,11 @@ impl Telegram {
             class: crate::connection::api_class(code),
             http_status: Some(status),
             telegram_error_code: i64::try_from(code).ok(),
+            edit_refusal: if code == 400 {
+                edit_refusal(value["description"].as_str().unwrap_or(""))
+            } else {
+                ""
+            },
         })
     }
     pub async fn call(
@@ -313,6 +322,34 @@ impl Telegram {
         }
         String::from_utf8(bytes).context("document must contain UTF-8 text")
     }
+}
+
+/// Fixed class of a refused `editMessageText`; the description itself is never
+/// kept. Empty means any other refusal.
+fn edit_refusal(description: &str) -> &'static str {
+    let reason = description
+        .strip_prefix("Bad Request: ")
+        .unwrap_or(description);
+    if reason.starts_with("message is not modified") {
+        "not_modified"
+    } else if [
+        "message to edit not found",
+        "message can't be edited",
+        "there is no text in the message to edit",
+        "MESSAGE_ID_INVALID",
+    ]
+    .iter()
+    .any(|known| reason.starts_with(known))
+    {
+        "not_found_or_uneditable"
+    } else {
+        ""
+    }
+}
+
+/// Whether the sender no longer wants this notification delivered.
+pub(crate) fn expired(payload: &Value, now: f64) -> bool {
+    payload["expires_at"].as_f64().is_some_and(|at| at <= now)
 }
 
 fn escape(s: &str) -> String {
@@ -473,6 +510,30 @@ async fn write_with_stop(
     }
 }
 
+/// Edits one delivered message; false means Telegram can no longer edit it.
+/// Repeating an edit is harmless, so an unclear outcome is retried like a read.
+async fn edit(
+    telegram: &Telegram,
+    target: &Value,
+    text: &str,
+    markup: &Value,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    let mut data = json!({"chat_id":target["chat_id"],"message_id":target["message_id"],"text":text,"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
+    if !markup.is_null() {
+        data["reply_markup"] = markup.clone();
+    }
+    let request = async { Ok(telegram.call("editMessageText", &data, true).await?) };
+    match write_with_stop(request, stop).await {
+        Ok(_) => Ok(true),
+        Err(error) => match error.downcast_ref::<Failure>().map(|f| f.edit_refusal) {
+            Some("not_modified") => Ok(true),
+            Some("not_found_or_uneditable") => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
 async fn checkpoint(
     store: &Store,
     event: &Value,
@@ -504,9 +565,10 @@ pub(crate) async fn deliver_with_stop(
     // The row is already claimed `sending`; an interruption before the final
     // write leaves it for uncertain reconciliation, never a resend.
     let payload = &event["payload"];
+    let mut editing = false;
     let result: Result<Value> = async {
         let check_expiry = || -> Result<()> {
-            if payload["expires_at"].as_f64().is_some_and(|v| v <= crate::now()) {
+            if expired(payload, crate::now()) {
                 return Err(Failure { status: "suppressed", reason: "notification expired".into(), delay: 0.0, ..Default::default() }.into());
             }
             Ok(())
@@ -524,11 +586,24 @@ pub(crate) async fn deliver_with_stop(
                     return Ok(json!(receipt));
                 }
                 anyhow::ensure!(receipt.len() < parts.len(), "receipt exceeds message parts");
+                let target = &event["edit_target"];
+                if parts.len() == 1 && target["message_id"].is_i64() && numeric_id(&target["chat_id"]) == bot.owner {
+                    editing = true;
+                    if edit(telegram, target, &parts[0], &payload["reply_markup"], stop).await? {
+                        let receipt = json!([{"message_id":target["message_id"],"chat_id":target["chat_id"]}]);
+                        checkpoint(store, event, "delivered", Some(receipt.clone()), "", 0.0, stop).await?;
+                        return Ok(receipt);
+                    }
+                    editing = false;
+                }
+                if payload["edit_only"] == true {
+                    return Err(Failure { status: "suppressed", reason: "message can no longer be edited".into(), delay: 0.0, ..Default::default() }.into());
+                }
                 for (i,part) in parts.iter().enumerate().skip(receipt.len()) {
                     check_expiry()?;
                     let mut data=json!({"chat_id":bot.owner,"text":part,"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
                     if i+1==parts.len() && !payload["reply_markup"].is_null(){data["reply_markup"]=payload["reply_markup"].clone()}
-                    if i==0 && payload["reply_to_message_id"].is_number(){data["reply_parameters"]=json!({"message_id":payload["reply_to_message_id"]})}
+                    if i==0 && payload["reply_to_message_id"].is_number(){data["reply_parameters"]=json!({"message_id":payload["reply_to_message_id"],"allow_sending_without_reply":true})}
                     if *stop.borrow() { return Err(interrupted()); }
                     let sent = write_with_stop(async { Ok(telegram.call("sendMessage", &data, false).await?) }, stop).await?;
                     valid_receipt(&sent, &bot.owner)?;
@@ -579,7 +654,10 @@ pub(crate) async fn deliver_with_stop(
                 return Err(error);
             }
             let failure = error.downcast_ref::<Failure>();
-            let status = failure.map(|f| f.status).unwrap_or("failed");
+            let status = match failure.map(|f| f.status).unwrap_or("failed") {
+                "uncertain" if editing => "pending",
+                status => status,
+            };
             let reason = failure
                 .map(|f| f.reason.as_str())
                 .unwrap_or("delivery validation failed");
@@ -598,7 +676,9 @@ pub(crate) async fn deliver_with_stop(
             {
                 return Err(error);
             }
-            Ok(if status == "pending" {
+            // One edit Telegram keeps failing must not hold back other messages.
+            let limited = failure.is_some_and(|f| f.class == "rate_limited");
+            Ok(if status == "pending" && (!editing || limited) {
                 delay.max(1.1)
             } else {
                 1.1

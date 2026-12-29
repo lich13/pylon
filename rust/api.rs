@@ -291,6 +291,12 @@ async fn dispatch_inner(app: &App, r: &Value) -> Result<Value> {
             Ok(json!({"ok":true}))
         }
         "delivery.submit" => {
+            // Only the gateway names the message an edit changes.
+            let mut submitted = p.clone();
+            if let Some(payload) = submitted.get_mut("payload").and_then(Value::as_object_mut) {
+                payload.remove(crate::edits::MESSAGE);
+            }
+            let p = &submitted;
             let snapshot = app.snapshot.read().await.clone();
             let fallback = ctx["bot"].as_str().context("bot missing")?;
             let routed;
