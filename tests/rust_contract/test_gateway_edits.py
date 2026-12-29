@@ -54,8 +54,8 @@ def test_edits_change_only_the_named_delivery_of_the_same_module_and_bot(workdir
             stored = database.execute("SELECT payload FROM events WHERE id='forged'").fetchone()[0]
         assert json.loads(stored) == {"text": "new"}
 
-        # Only the placeholder of the original is left after seven days.
+        # A placeholder from before v0.5.36 may name only the last part of a longer text.
         retained(home, "old", "text", {"text": "old"}, {"message_id": 17, "chat_id": 101})
         rpc_value(home, "delivery.submit", request("old-2", {"text": "newer", "edit_event_id": "old"}), alpha)
         wait_for(lambda: event_status(home, "old-2", "delivered"))
-        assert message_calls()[-1] == ("editMessageText", 17, "newer")
+        assert message_calls()[-1] == ("sendMessage", None, "newer")

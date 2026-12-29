@@ -1148,6 +1148,7 @@ impl Store {
                 module: &module,
                 bot,
                 payload: &payload,
+                attempts,
                 created_at,
                 updated_at,
             };

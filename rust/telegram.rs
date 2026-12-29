@@ -458,15 +458,18 @@ fn valid_receipt(value: &Value, owner: &str) -> Result<()> {
         || value["chat"]["id"].as_i64().is_none()
         || numeric_id(&value["chat"]["id"]) != owner
     {
-        return Err(Failure {
-            status: "uncertain",
-            reason: "Telegram receipt invalid".into(),
-            delay: 0.0,
-            ..Default::default()
-        }
-        .into());
+        return Err(invalid_receipt().into());
     }
     Ok(())
+}
+
+fn invalid_receipt() -> Failure {
+    Failure {
+        status: "uncertain",
+        reason: "Telegram receipt invalid".into(),
+        delay: 0.0,
+        ..Default::default()
+    }
 }
 
 pub async fn deliver(store: &Store, telegram: &Telegram, bot: &Bot, event: &Value) -> Result<f64> {
@@ -525,7 +528,13 @@ async fn edit(
     }
     let request = async { Ok(telegram.call("editMessageText", &data, true).await?) };
     match write_with_stop(request, stop).await {
-        Ok(_) => Ok(true),
+        Ok(edited) => {
+            valid_receipt(&edited, &numeric_id(&target["chat_id"]))?;
+            if edited["message_id"] != target["message_id"] {
+                return Err(invalid_receipt().into());
+            }
+            Ok(true)
+        }
         Err(error) => match error.downcast_ref::<Failure>().map(|f| f.edit_refusal) {
             Some("not_modified") => Ok(true),
             Some("not_found_or_uneditable") => Ok(false),

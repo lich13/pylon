@@ -76,6 +76,24 @@ fn one_legacy_buffered_file_blocks_downgrade() {
 }
 
 #[test]
+fn unfinished_edits_block_downgrade() {
+    let (_temporary, config, database_path) = home_with_state(1, false);
+    let database = Connection::open(&database_path).unwrap();
+    database
+        .execute(
+            "INSERT INTO events(id,profile,job_id,kind,payload,status,next_attempt,created_at,updated_at,module) VALUES('edit','bot','job','text',?,'pending',0,1,1,'alpha')",
+            [r#"{"text":"two","edit_event_id":"news"}"#],
+        )
+        .unwrap();
+    let report = downgrade::check(&config, "0.5.35");
+    assert_eq!((report.ok, report.reason), (false, Some("pending_edits")));
+    database
+        .execute("UPDATE events SET status='delivered'", [])
+        .unwrap();
+    assert!(downgrade::check(&config, "0.5.35").ok);
+}
+
+#[test]
 fn withdrawn_old_and_malformed_targets_are_unsupported() {
     let (_temporary, config, _database_path) = home_with_state(1, false);
     for target in [

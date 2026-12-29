@@ -326,6 +326,8 @@ class FakeTelegram:
             if isinstance(chat_id, str) and chat_id.isdigit():
                 chat_id = int(chat_id)
             return {"message_id": self._message_id, "chat": {"id": chat_id}}
+        if method == "editMessageText":
+            return {"message_id": body.get("message_id"), "chat": {"id": int(body.get("chat_id", 0))}}
         if method == "sendDocument":
             self._message_id += 1
             chat_id = body.get("chat_id")

@@ -79,10 +79,17 @@ fn inspect(
     let (_lock, db) = read_only_state(&path)?;
     db.busy_timeout(Duration::from_secs(1))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    db.query_row("SELECT count(*) FROM events WHERE 0", [], |row| {
-        row.get::<_, u64>(0)
-    })?;
-    Ok((version > readable).then_some("state_requires_newer_gateway"))
+    // Every supported target predates edits and would send them as new messages.
+    let edits: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE status IN ('pending','sending','uncertain') AND instr(payload,'\"edit_')>0)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(if version > readable {
+        Some("state_requires_newer_gateway")
+    } else {
+        edits.then_some("pending_edits")
+    })
 }
 
 /// SQLite mode=ro can still create WAL/SHM sidecars. Hold a POSIX database lock

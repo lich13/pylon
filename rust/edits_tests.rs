@@ -391,6 +391,16 @@ async fn an_unknown_original_is_awaited_before_the_edit_is_sent_alone() {
             call("send", None, "x")
         ]
     );
+
+    // An edit that was tried does not wait for its original once more.
+    f.submit("lost-2", json!({"text":"y","edit_event_id":"lost"}))
+        .unwrap();
+    f.sql(
+        "UPDATE events SET attempts=1,updated_at=updated_at-1 WHERE id=?",
+        "lost-2",
+    );
+    f.drain().await;
+    assert_eq!(f.log(), [call("send", None, "y")]);
 }
 
 #[tokio::test]
@@ -492,6 +502,28 @@ async fn a_backed_off_edit_never_overwrites_a_newer_one() {
         [call("edit", 501, "four"), call("edit", 501, "clicked")]
     );
 
+    // A newer edit that was tried may have changed the message already, so the
+    // older one stays out while the newer one waits for its next attempt.
+    for (id, text) in [("news-old", "old"), ("news-new", "new")] {
+        f.refuse("editMessageText", 502, "Bad Gateway");
+        f.send(id, json!({"text":text,"edit_event_id":"news"}))
+            .await;
+        assert_eq!(f.event(id)["status"], "pending");
+    }
+    f.wake("news-old");
+    f.drain().await;
+    assert_eq!(f.event("news-old")["status"], "suppressed");
+    f.wake("news-new");
+    f.drain().await;
+    assert_eq!(
+        f.log(),
+        [
+            call("edit", 501, "old"),
+            call("edit", 501, "new"),
+            call("edit", 501, "new")
+        ]
+    );
+
     // Edits queued together collapse into the newest one.
     f.click(
         2,
@@ -525,6 +557,27 @@ async fn unclear_edit_outcomes_are_retried_without_holding_back_other_messages()
         f.log(),
         [call("edit", 501, "two"), call("edit", 501, "two")]
     );
+
+    // An answer that does not confirm this very message is no confirmation.
+    for (id, result) in [
+        ("odd-1", json!(true)),
+        ("odd-2", json!({"message_id":7,"chat":{"id":101}})),
+        ("odd-3", json!({"message_id":501,"chat":{"id":9}})),
+    ] {
+        f.log();
+        let body = json!({"ok":true,"result":result});
+        let odd = ("editMessageText", 200, body);
+        f.remote.lock().unwrap().refusals.push_back(odd);
+        let edit = json!({"text":"odd","edit_event_id":"news"});
+        assert_eq!(f.send(id, edit).await["status"], "pending");
+        f.wake(id);
+        f.drain().await;
+        assert_eq!(f.event(id)["receipt"], receipt(501));
+        assert_eq!(
+            f.log(),
+            [call("edit", 501, "odd"), call("edit", 501, "odd")]
+        );
+    }
 
     // A stop during the request leaves the edit pending, not uncertain.
     f.submit("news-3", json!({"text":"three","edit_event_id":"news"}))
@@ -560,7 +613,7 @@ async fn split_messages_and_split_contents_are_not_editable() {
         .await;
     f.drain().await;
     assert_eq!(f.log(), [call("send", None, "clicked")]);
-    // The retained record of a split text still tells that it was split.
+    // Records written before v0.5.36 do not tell whether the text was split.
     f.retain("long");
     assert_eq!(f.send("long-3", only).await["status"], "suppressed");
     assert!(f.owns(502, "alpha|x"));
@@ -573,6 +626,17 @@ async fn split_messages_and_split_contents_are_not_editable() {
     let grown = json!({"text":long,"edit_event_id":"news","edit_only":true});
     assert_eq!(f.send("news-2", grown).await["status"], "suppressed");
     assert_eq!(f.log(), [call("send", None, "one")]);
+
+    // Confirming an interrupted split delivery keeps the receipts it had.
+    f.send("cut", json!({"text":long})).await;
+    f.log();
+    f.sql(
+        "UPDATE events SET receipt=json_array(json_extract(receipt,'$[0]')) WHERE id=?",
+        "cut",
+    );
+    let only = json!({"text":"short","edit_event_id":"cut","edit_only":true});
+    assert_eq!(f.send("cut-2", only).await["status"], "suppressed");
+    assert!(f.log().is_empty());
 }
 
 #[tokio::test]
@@ -624,6 +688,20 @@ async fn an_edit_stays_within_its_module_bot_and_message_kind() {
         edit["payload"]["edit_event_id"] = target;
         assert!(store.submit("alpha", &edit, "bot").is_err());
     }
+    // Every edit names the first message, never another edit.
+    f.send("news-2", json!({"text":"two","edit_event_id":"news"}))
+        .await;
+    f.log();
+    assert!(
+        f.submit("news-3", json!({"text":"three","edit_event_id":"news-2"}))
+            .is_err()
+    );
+    f.submit("loop-a", json!({"text":"a","edit_event_id":"loop-b"}))
+        .unwrap();
+    assert!(
+        f.submit("loop-b", json!({"text":"b","edit_event_id":"loop-a"}))
+            .is_err()
+    );
     // An original that turns out to be foreign fails the edit alone.
     f.submit("early", json!({"text":"two","edit_event_id":"foreign"}))
         .unwrap();

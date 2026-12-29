@@ -59,11 +59,12 @@ pub(crate) fn payload_digest(value: &Value) -> String {
     crate::digest(value.to_string())
 }
 
-/// Kept among the callback digests of a text that was split into several
-/// messages; only the last one is retained. A new field would make the record
-/// unreadable for v0.5.35, and no button can carry an object as its data.
-fn split_marker() -> String {
-    payload_digest(&json!({"split":true}))
+/// Kept among the callback digests of a text delivered as one message. Records
+/// without it may name only the last part of a longer text, as every one written
+/// before v0.5.36 does. A new field would make the record unreadable for v0.5.35,
+/// and no button can carry an object as its data.
+fn whole_marker() -> String {
+    payload_digest(&json!({"whole":true}))
 }
 
 fn telegram_receipt(receipt: &Value) -> bool {
@@ -120,12 +121,13 @@ impl Gone {
         );
         Ok(())
     }
-    /// The delivered message, or null when it is only a fragment of the text.
+    /// The delivered message, or null when it may be only a part of the text.
     pub fn whole_message(&self) -> Value {
-        if self.callbacks.contains(&split_marker()) {
-            return Value::Null;
+        if self.callbacks.contains(&whole_marker()) {
+            self.receipt.clone()
+        } else {
+            Value::Null
         }
-        self.receipt.clone()
     }
     fn message_key(&self) -> Option<String> {
         (self.kind != "bark")
@@ -329,8 +331,8 @@ pub(crate) fn from_event(event: &Value, now: f64, days: u32) -> Option<Gone> {
             }
         }
     }
-    if receipt.as_array().is_some_and(|r| r.len() > 1) {
-        callbacks.push(split_marker());
+    if (kind, status) == ("text", "delivered") && receipt.as_array().is_none_or(|r| r.len() == 1) {
+        callbacks.push(whole_marker());
     }
     callbacks.sort();
     callbacks.dedup();
