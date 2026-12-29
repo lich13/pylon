@@ -2,6 +2,18 @@
 
 Rust 实现的个人 Telegram 网关。核心提供多机器人连接、本人鉴权、可靠投递、任务调度、进程管理和受限管理接口。业务代码、文案、规则、模型调用与特权 helper 在独立的普通目录维护，不属于这个仓库。
 
+## v0.5.36 就地编辑消息
+
+- **就地编辑**：`text` 消息可以改掉已发出的一条，不再每次另发。按钮回复返回 `edit: true` 时改被点击的那条；后台进展在 payload 带 `edit_event_id` 时改原事件送达的那条，加 `edit_only` 则改不了也不新发。规则与限制见 `docs/extensions.md`「就地编辑消息」。
+- **先后与重试**：同一条消息已有更新的编辑时，旧的作废；编辑遇到连接失败、超时或 5xx 会重试，不进入待核对。
+- **回复已删除的消息**：带 `reply_to_message_id` 的消息在原消息已删除时照常发出，此前会永久失败。
+- 支持回退至 v0.5.35（数据库结构未变）；回退前 `downgrade-check --target-version 0.5.35` 须通过。v0.5.35 不认得编辑字段，会把待发的编辑（含 `edit_only`）当成新消息发出，所以先回退会发编辑的模块，再确认下面两条只读查询都没有结果：
+
+  ```bash
+  sudo -n sqlite3 -readonly /srv/pylon/gateway/state.sqlite3 "SELECT id,module,status FROM events WHERE status IN ('pending','sending','uncertain') AND instr(payload,'\"edit_')>0"
+  sudo -n sqlite3 -readonly /srv/pylon/data/outbox.sqlite3 "SELECT e.id,t.module,e.status FROM events e JOIN transfers t ON t.event_id=e.id WHERE e.status IN ('pending','sending','uncertain') AND instr(e.payload,'\"edit_')>0"
+  ```
+
 ## v0.5.35 修复保留清理后的空转
 
 - **CPU**：网关的维护循环按每天保留清理的时间计算等待，恢复每分钟检查一次。此前按每小时锁清理的时间计算，而网关只在每天清理后更新它，清理完一小时后等待变成 0，循环空转到次日，约占一个核心的 35%。
